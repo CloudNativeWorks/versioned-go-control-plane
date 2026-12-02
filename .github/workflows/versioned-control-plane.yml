@@ -1,49 +1,79 @@
 name: Generate Versioned Go Control Plane
 
+# Publishes go-control-plane <control_plane_version> built against the protos
+# of Envoy <envoy_version> as the tag <control_plane_version>-<envoy_version>
+# (e.g. v0.15.0-v1.40.2).
+#
+# Tags are immutable. Once a tag is fetched, the Go module proxy and
+# sum.golang.org keep its content forever, so this workflow never moves an
+# existing tag:
+#   - the release tag must not exist yet (the run fails otherwise);
+#   - envoy/, ratelimit/ and contrib/ modules that already have a release for
+#     this Envoy version are reused as released (checked against the module
+#     proxy) and their tags are left alone; only missing ones are generated
+#     and tagged.
+# The assembly and checks live in scripts/assemble.sh, which also runs
+# locally.
+
 on:
   workflow_dispatch:
     inputs:
       control_plane_version:
-        description: "Go Control Plane version to fork (e.g., v0.13.4)"
-        default: "v0.13.4"
+        description: "Upstream go-control-plane version (e.g. v0.15.0)"
+        default: "v0.15.0"
         required: true
         type: string
       envoy_version:
-        description: "Envoy version to use for protos (e.g., v1.34.3)"
+        description: "Envoy version for the protos (e.g. v1.40.2)"
+        default: "v1.40.2"
         required: true
-        default: "v1.34.2"
         type: string
 
 permissions:
   contents: write
 
+env:
+  REPO: CloudNativeWorks/versioned-go-control-plane
+  CP_VERSION: ${{ github.event.inputs.control_plane_version }}
+  ENVOY_VERSION: ${{ github.event.inputs.envoy_version }}
+
 jobs:
   build_release:
     runs-on: ubuntu-22.04
     steps:
-      # --------------------------------------------------
-      # 1) Configure Git identity (global settings)
-      # --------------------------------------------------
+      - name: Validate inputs and check the tag is free
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$CP_VERSION" =~ $semver ]] || { echo "control_plane_version must look like v0.15.0, got: $CP_VERSION"; exit 1; }
+          [[ "$ENVOY_VERSION" =~ $semver ]] || { echo "envoy_version must look like v1.40.2, got: $ENVOY_VERSION"; exit 1; }
+          TAG="${CP_VERSION}-${ENVOY_VERSION}"
+          if git ls-remote --exit-code --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists. Published tags are immutable; nothing to do."
+            exit 1
+          fi
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists."
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "Will publish ${TAG}"
+
       - name: Configure Git
         run: |
           git config --global user.name "GitHub Action"
           git config --global user.email "action@github.com"
           git config --global init.defaultBranch main
 
-      # --------------------------------------------------
-      # 2) Checkout current repository (main branch)
-      # --------------------------------------------------
-      - name: Checkout Current Repository
+      - name: Checkout this repository
         uses: actions/checkout@v4
         with:
           path: current-repo
           fetch-depth: 1
           ref: main
 
-      # --------------------------------------------------
-      # 3) Checkout the official Go Control Plane repo
-      # --------------------------------------------------
-      - name: Checkout Go Control Plane
+      - name: Checkout upstream go-control-plane
         uses: actions/checkout@v4
         with:
           repository: envoyproxy/go-control-plane
@@ -51,150 +81,41 @@ jobs:
           path: go-control-plane
           fetch-depth: 0
 
-      # --------------------------------------------------
-      # 4) Enable Git LFS for large file storage
-      # --------------------------------------------------
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-control-plane/go.mod
+          cache: false
+
       - name: Setup Git LFS
         run: |
           git lfs install
           cd go-control-plane
           git lfs install
 
-      # --------------------------------------------------
-      # 5) Update module name and import paths
-      # --------------------------------------------------
-      - name: Update Module Name
-        run: |
-          cd go-control-plane
-          # Replace the module name in go.mod
-          sed -i 's|module github.com/envoyproxy/go-control-plane|module github.com/CloudNativeWorks/versioned-go-control-plane|g' go.mod
-          # Replace all import paths in .go files
-          find . -type f -name "*.go" -exec sed -i 's|github.com/envoyproxy/go-control-plane|github.com/CloudNativeWorks/versioned-go-control-plane|g' {} \;
+      # Renames the module path and swaps in already released envoy /
+      # ratelimit / contrib modules (verified against the module proxy).
+      - name: Prepare release tree
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: current-repo/scripts/assemble.sh prepare go-control-plane "$ENVOY_VERSION"
 
-      # --------------------------------------------------
-      # 6) Checkout Envoy repository (for proto sources)
-      # --------------------------------------------------
-      - name: Checkout Envoy Repository
+      - name: Checkout Envoy repository (for proto sources)
+        if: steps.prepare.outputs.envoy_exists == 'false'
         uses: actions/checkout@v4
         with:
           repository: envoyproxy/envoy
           ref: ${{ github.event.inputs.envoy_version }}
           path: envoy-src
 
-      # --------------------------------------------------
-      # 7) Check existing releases in the forked repo
-      #    and download them if present
-      # --------------------------------------------------
-      - name: Check and Download Existing Releases
-        id: check_releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ENVOY_VERSION=$(echo ${{ github.event.inputs.envoy_version }} | sed 's/^v//')
-          CONTROL_PLANE_VERSION=$(echo ${{ github.event.inputs.control_plane_version }} | sed 's/^v//')
-          TAG_VERSION="${CONTROL_PLANE_VERSION}-envoy${ENVOY_VERSION}"
-          
-          # Check if the main release (v{TAG_VERSION}) already exists
-          if gh release view "v${TAG_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane &>/dev/null; then
-            echo "Release v${TAG_VERSION} already exists. Skipping pipeline..."
-            echo "main_release_exists=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          echo "main_release_exists=false" >> $GITHUB_OUTPUT
-          
-          # Set ratelimit version to match envoy version for versioned releases
-          RATELIMIT_VERSION="v${ENVOY_VERSION}"
-          echo "RATELIMIT_VERSION=${RATELIMIT_VERSION}" >> $GITHUB_ENV
-          
-          # Prepare temporary directories
-          mkdir -p temp/{envoy,ratelimit,contrib}
-          
-          # Check and download Envoy release
-          if gh release view "envoy/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane &>/dev/null; then
-            echo "Found existing Envoy release, downloading..."
-            gh release download "envoy/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane --dir temp/envoy
-            cd temp/envoy
-            tar xzf *.tar.gz
-            if [ -d "envoy" ]; then
-              cd ../..
-              cp -r temp/envoy/envoy/* go-control-plane/envoy/
-            else
-              cd ../..
-              echo "Error: No envoy directory found in the release tarball"
-              exit 1
-            fi
-            echo "envoy_exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "envoy_exists=false" >> $GITHUB_OUTPUT
-          fi
-          
-          # Check and download Ratelimit release (now versioned with envoy)
-          if gh release view "ratelimit/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane &>/dev/null; then
-            echo "Found existing Ratelimit release for envoy ${ENVOY_VERSION}, downloading..."
-            gh release download "ratelimit/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane --dir temp/ratelimit
-            cd temp/ratelimit
-            tar xzf *.tar.gz
-            if [ -d "ratelimit" ]; then
-              cd ../..
-              cp -r temp/ratelimit/ratelimit/* go-control-plane/ratelimit/
-            else
-              cd ../..
-              echo "Error: No ratelimit directory found in the release tarball"
-              exit 1
-            fi
-            echo "ratelimit_exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "ratelimit_exists=false" >> $GITHUB_OUTPUT
-          fi
-          
-          # Check and download Contrib release
-          if gh release view "contrib/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane &>/dev/null; then
-            echo "Found existing Contrib release, downloading..."
-            gh release download "contrib/v${ENVOY_VERSION}" --repo CloudNativeWorks/versioned-go-control-plane --dir temp/contrib
-            cd temp/contrib
-            tar xzf *.tar.gz
-            if [ -d "contrib" ]; then
-              cd ../..
-              cp -r temp/contrib/contrib/* go-control-plane/contrib/
-            else
-              cd ../..
-              echo "Error: No contrib directory found in the release tarball"
-              exit 1
-            fi
-            echo "contrib_exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "contrib_exists=false" >> $GITHUB_OUTPUT
-          fi
-          
-          # Clean up temporary folder
-          rm -rf temp
-
-      # --------------------------------------------------
-      # 7.5) Rewrite `option go_package` in every Envoy .proto
-      #
-      # Why this exists:
-      #   protoc-gen-go v1.36+ emits the FileDescriptorProto raw bytes as a
-      #   Go *string* literal containing the go_package value. The post-build
-      #   sed in step 9 used to silently rewrite that string from
-      #   `github.com/envoyproxy/go-control-plane` to
-      #   `github.com/CloudNativeWorks/versioned-go-control-plane` — but it
-      #   does not adjust the proto wire-format length prefix that precedes
-      #   the string. The descriptor parser then walks past the buffer and
-      #   panics at runtime with `slice bounds out of range [-4:]`
-      #   (filedesc/desc_init.go:174).
-      #
-      #   Older protoc-gen-go (≤ v1.30) wrote the descriptor as a []byte
-      #   literal, where the import path is not present as text, so sed
-      #   had no effect on the descriptor and everything happened to work.
-      #
-      #   The clean fix is to update the source-of-truth — the .proto's
-      #   `option go_package` — *before* protoc runs. The generated
-      #   descriptors then bake in the correct path with a matching length
-      #   prefix, and step 9's sed becomes a no-op for descriptors (it
-      #   only touches comments / non-descriptor strings).
-      # --------------------------------------------------
+      # protoc-gen-go v1.36+ embeds go_package as a Go string literal inside
+      # the raw descriptor, with a length prefix a later sed cannot adjust
+      # (runtime panic: slice bounds out of range in filedesc/desc_init.go).
+      # Rewriting `option go_package` in the .proto sources before protoc
+      # runs bakes the correct path in with a matching length.
       - name: Patch go_package in Envoy proto sources
-        if: steps.check_releases.outputs.envoy_exists == 'false'
+        if: steps.prepare.outputs.envoy_exists == 'false'
         run: |
           cd envoy-src
           find api -type f -name "*.proto" -exec sed -i \
@@ -202,199 +123,126 @@ jobs:
             {} \;
           echo "Patched go_package in $(find api -type f -name '*.proto' | wc -l) .proto files"
 
-      # --------------------------------------------------
-      # 8) Build Envoy Go protos using Envoy's Docker image
-      # --------------------------------------------------
-      - name: Build Envoy Go Protos
-        if: steps.check_releases.outputs.envoy_exists == 'false'
+      - name: Build Envoy Go protos
+        if: steps.prepare.outputs.envoy_exists == 'false'
         run: |
           cd envoy-src
-
-          # Use Envoy's Docker image to build Go protos
-          # This ensures all dependencies (LLVM toolchain, etc.) are available
           ./ci/run_envoy_docker.sh './ci/do_ci.sh api.go'
 
-      # --------------------------------------------------
-      # 9) Sync generated protos to go-control-plane
-      # --------------------------------------------------
-      - name: Sync Envoy Protos
-        if: steps.check_releases.outputs.envoy_exists == 'false'
+      - name: Sync generated protos
+        if: steps.prepare.outputs.envoy_exists == 'false'
         run: |
           cd go-control-plane
-
-          # Set versions
-          ENVOY_VERSION=$(echo ${{ github.event.inputs.envoy_version }} | sed 's/^v//')
-          RATELIMIT_VERSION="v${ENVOY_VERSION}"
           IMPORT_BASE="github.com/CloudNativeWorks/versioned-go-control-plane"
+          ENVOY="${ENVOY_VERSION#v}"
 
-          # Remove any existing envoy/contrib directories before sync
           rm -rf envoy contrib
           mkdir -p envoy contrib
-
-          # Copy generated proto files from Envoy build output
           for src in envoy contrib; do
             if [ -d "../envoy-src/build_go/${src}" ]; then
               echo "Copying ../envoy-src/build_go/${src}/* -> ${src}"
               cp -r "../envoy-src/build_go/${src}"/* "${src}/"
-
-              # Defensive sed: rewrite any residual references in generated .go
-              # files (comments, helper code). The .proto-level patch in step 7.5
-              # already produced descriptors and imports with the correct path,
-              # so this should be a no-op for raw descriptors and only touches
-              # incidental occurrences. DO NOT rely on this step to rename the
-              # module — descriptors generated with protoc-gen-go ≥ v1.36 embed
-              # their go_package as a Go string literal whose proto length
-              # prefix this sed cannot adjust.
+              # Only touches comments and helper code; descriptors already
+              # carry the right path from the go_package patch above.
               find "${src}" -type f -name "*.go" -exec sed -i "s|github.com/envoyproxy/go-control-plane|${IMPORT_BASE}|g" {} \;
             fi
           done
-          
-          # Strip the 'v' prefix from versions
-          CONTROL_PLANE_VERSION=$(echo ${{ github.event.inputs.control_plane_version }} | sed 's/^v//')
-          ENVOY_VERSION=$(echo ${{ github.event.inputs.envoy_version }} | sed 's/^v//')
-          TAG_VERSION="${CONTROL_PLANE_VERSION}-envoy${ENVOY_VERSION}"
-          
-          # Update the main go.mod with module replacements
-          printf "module github.com/CloudNativeWorks/versioned-go-control-plane\n\ngo 1.22\n\nreplace (\n  github.com/CloudNativeWorks/versioned-go-control-plane/envoy => ./envoy\n  github.com/CloudNativeWorks/versioned-go-control-plane/ratelimit => ./ratelimit\n)\n\nrequire (\n  github.com/CloudNativeWorks/versioned-go-control-plane/envoy v%s\n  github.com/CloudNativeWorks/versioned-go-control-plane/ratelimit %s\n  github.com/google/go-cmp v0.6.0\n  github.com/stretchr/testify v1.10.0\n  go.uber.org/goleak v1.3.0\n  google.golang.org/genproto/googleapis/rpc v0.0.0-20241015192408-796eee8c2d53\n  google.golang.org/grpc v1.69.4\n  google.golang.org/protobuf v1.36.3\n)\n" "${ENVOY_VERSION}" "${RATELIMIT_VERSION}" > go.mod
-          
-          echo "Debug: Generated go.mod content:"
-          cat go.mod
-          echo "Debug: ENVOY_VERSION=${ENVOY_VERSION}"
-          echo "Debug: RATELIMIT_VERSION=${RATELIMIT_VERSION}"
-          
-          # envoy/go.mod
-          printf "module github.com/CloudNativeWorks/versioned-go-control-plane/envoy\n\ngo 1.22\n\nrequire (\n  google.golang.org/genproto/googleapis/rpc v0.0.0-20241015192408-796eee8c2d53\n  google.golang.org/protobuf v1.36.3\n)\n" > envoy/go.mod
-          
-          # ratelimit/go.mod
-          printf "module github.com/CloudNativeWorks/versioned-go-control-plane/ratelimit\n\ngo 1.22\n\nrequire (\n  github.com/CloudNativeWorks/versioned-go-control-plane/envoy v%s\n  google.golang.org/protobuf v1.36.3\n)\n\nreplace github.com/CloudNativeWorks/versioned-go-control-plane/envoy => ../envoy\n" "${ENVOY_VERSION}" > ratelimit/go.mod
-          
-          # contrib/go.mod (only if contrib directory exists)
-          if [ -d "contrib" ]; then
-            printf "module github.com/CloudNativeWorks/versioned-go-control-plane/contrib\n\ngo 1.22\n\nrequire (\n  github.com/CloudNativeWorks/versioned-go-control-plane/envoy v%s\n  google.golang.org/protobuf v1.36.3\n)\n\nreplace github.com/CloudNativeWorks/versioned-go-control-plane/envoy => ../envoy\n" "${ENVOY_VERSION}" > contrib/go.mod
+
+          printf "module %s/envoy\n\ngo 1.22\n\nrequire (\n  google.golang.org/genproto/googleapis/rpc v0.0.0-20241015192408-796eee8c2d53\n  google.golang.org/protobuf v1.36.3\n)\n" "${IMPORT_BASE}" > envoy/go.mod
+          if [ "${{ steps.prepare.outputs.ratelimit_exists }}" != "true" ]; then
+            printf "module %s/ratelimit\n\ngo 1.22\n\nrequire (\n  %s/envoy v%s\n  google.golang.org/protobuf v1.36.3\n)\n\nreplace %s/envoy => ../envoy\n" "${IMPORT_BASE}" "${IMPORT_BASE}" "${ENVOY}" "${IMPORT_BASE}" > ratelimit/go.mod
           fi
-          
-          # Tidy up each module's dependencies
-          go mod tidy
-          cd envoy && go mod tidy && cd ..
-          if [ -d "contrib" ]; then
-            cd contrib && go mod tidy && cd ..
+          if [ -d contrib ] && [ -n "$(ls -A contrib)" ]; then
+            printf "module %s/contrib\n\ngo 1.22\n\nrequire (\n  %s/envoy v%s\n  google.golang.org/protobuf v1.36.3\n)\n\nreplace %s/envoy => ../envoy\n" "${IMPORT_BASE}" "${IMPORT_BASE}" "${ENVOY}" "${IMPORT_BASE}" > contrib/go.mod
+          else
+            rm -rf contrib
           fi
 
-      # --------------------------------------------------
-      # 10) Push changes and create tags if the main
-      #     release does not exist
-      # --------------------------------------------------
-      - name: Push Changes and Create Tags
-        if: steps.check_releases.outputs.main_release_exists == 'false'
+          (cd envoy && go mod tidy)
+          if [ -d contrib ]; then (cd contrib && go mod tidy); fi
+
+      # Root go.mod -> our envoy/ratelimit at this Envoy version, tidy, then
+      # verify (no upstream path left, build, vet, consumer build).
+      - name: Finalize and verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: current-repo/scripts/assemble.sh finalize go-control-plane "$ENVOY_VERSION"
+
+      - name: Push branch and tags
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd go-control-plane
-          
-          # Remove existing .git to start fresh
           rm -rf .git
-          
-          # Strip the 'v' prefix from input versions
-          CONTROL_PLANE_VERSION=$(echo ${{ github.event.inputs.control_plane_version }} | sed 's/^v//')
-          ENVOY_VERSION=$(echo ${{ github.event.inputs.envoy_version }} | sed 's/^v//')
-          RATELIMIT_VERSION="v${ENVOY_VERSION}"
-          
-          TAG_VERSION="${CONTROL_PLANE_VERSION}-envoy${ENVOY_VERSION}"
-          BRANCH_NAME="release/${CONTROL_PLANE_VERSION}-envoy${ENVOY_VERSION}"
-          REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/CloudNativeWorks/versioned-go-control-plane.git"
-          
-          # Initialize a new git repo and configure identity
           git init
           git config user.name "GitHub Action"
           git config user.email "action@github.com"
-          
-          # Remove any workflow/CI files from the fork
+
           rm -rf .github/workflows/
           find . -name "ci.yaml" -type f -delete
           find . -name "ci.yml" -type f -delete
-          
-          git add .
-          git commit -m "Generated protos from envoy ${{ github.event.inputs.envoy_version }}"
-          
-          # Prepare remote and branch
-          git remote add origin "${REPO_URL}"
-          git checkout -b "${BRANCH_NAME}"
-          
-          # Create tags for each module
-          git tag "v${TAG_VERSION}"                 # main module
-          git tag "envoy/v${ENVOY_VERSION}"         # envoy module
-          git tag "ratelimit/v${ENVOY_VERSION}"     # ratelimit module (now versioned with envoy)
-          if [ -d "contrib" ]; then
-            git tag "contrib/v${ENVOY_VERSION}"     # contrib module
-          fi
-          
-          # Push the new branch and all tags
-          git push -u origin "${BRANCH_NAME}" --force
-          git push origin "v${TAG_VERSION}" --force
-          git push origin "envoy/v${ENVOY_VERSION}" --force
-          git push origin "ratelimit/v${ENVOY_VERSION}" --force
-          if [ -d "contrib" ]; then
-            git push origin "contrib/v${ENVOY_VERSION}" --force
-          fi
 
-      # --------------------------------------------------
-      # 11) Create GitHub releases for each module
-      #     if the main release doesn't exist
-      # --------------------------------------------------
-      - name: Create Releases
-        if: steps.check_releases.outputs.main_release_exists == 'false'
+          git add .
+          git commit -q -m "go-control-plane ${CP_VERSION} with Envoy ${ENVOY_VERSION} protos"
+
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+          BRANCH="release/${TAG}"
+          git checkout -b "${BRANCH}"
+
+          # Only the release tag, plus module tags that did not exist yet.
+          # Never --force: an existing tag must stay where it is.
+          TAGS=("${TAG}")
+          [ "${{ steps.prepare.outputs.envoy_exists }}" = "true" ] || TAGS+=("envoy/${ENVOY_VERSION}")
+          [ "${{ steps.prepare.outputs.ratelimit_exists }}" = "true" ] || TAGS+=("ratelimit/${ENVOY_VERSION}")
+          if [ -d contrib ] && [ "${{ steps.prepare.outputs.contrib_exists }}" != "true" ]; then
+            TAGS+=("contrib/${ENVOY_VERSION}")
+          fi
+          for t in "${TAGS[@]}"; do git tag "$t"; done
+
+          git push -u origin "${BRANCH}"
+          for t in "${TAGS[@]}"; do
+            echo "Pushing tag $t"
+            git push origin "refs/tags/$t"
+          done
+
+      - name: Create releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd go-control-plane
-          
-          CONTROL_PLANE_VERSION=$(echo ${{ github.event.inputs.control_plane_version }} | sed 's/^v//')
-          ENVOY_VERSION=$(echo ${{ github.event.inputs.envoy_version }} | sed 's/^v//')
-          RATELIMIT_VERSION="v${ENVOY_VERSION}"
-          TAG_VERSION="${CONTROL_PLANE_VERSION}-envoy${ENVOY_VERSION}"
-          
-          # Envoy release (if missing)
-          if [ "${{ steps.check_releases.outputs.envoy_exists }}" != "true" ]; then
+          ENVOY="${ENVOY_VERSION#v}"
+          CP="${CP_VERSION#v}"
+
+          if [ "${{ steps.prepare.outputs.envoy_exists }}" != "true" ]; then
             tar -czf envoy.tar.gz envoy/
-            gh release create \
-              "envoy/v${ENVOY_VERSION}" \
-              envoy.tar.gz \
-              --title "Envoy Module ${ENVOY_VERSION}" \
-              --notes "Envoy protos generated from envoy ${{ github.event.inputs.envoy_version }}" \
-              --repo CloudNativeWorks/versioned-go-control-plane
+            gh release create "envoy/${ENVOY_VERSION}" envoy.tar.gz \
+              --title "Envoy Module ${ENVOY}" \
+              --notes "Envoy protos generated from envoy ${ENVOY_VERSION}" \
+              --repo "${REPO}"
             rm envoy.tar.gz
           fi
-          
-          # Ratelimit release (if missing) - now versioned with envoy
-          if [ "${{ steps.check_releases.outputs.ratelimit_exists }}" != "true" ]; then
+
+          if [ "${{ steps.prepare.outputs.ratelimit_exists }}" != "true" ]; then
             tar -czf ratelimit.tar.gz ratelimit/
-            gh release create \
-              "ratelimit/v${ENVOY_VERSION}" \
-              ratelimit.tar.gz \
-              --title "Ratelimit Module v${ENVOY_VERSION}" \
-              --notes "Ratelimit module for versioned-go-control-plane with Envoy ${ENVOY_VERSION}" \
-              --repo CloudNativeWorks/versioned-go-control-plane
+            gh release create "ratelimit/${ENVOY_VERSION}" ratelimit.tar.gz \
+              --title "Ratelimit Module ${ENVOY_VERSION}" \
+              --notes "Ratelimit module for versioned-go-control-plane with Envoy ${ENVOY}" \
+              --repo "${REPO}"
             rm ratelimit.tar.gz
           fi
-          
-          # Contrib release (if missing)
-          if [ -d "contrib" ] && [ "${{ steps.check_releases.outputs.contrib_exists }}" != "true" ]; then
+
+          if [ -d contrib ] && [ "${{ steps.prepare.outputs.contrib_exists }}" != "true" ]; then
             tar -czf contrib.tar.gz contrib/
-            gh release create \
-              "contrib/v${ENVOY_VERSION}" \
-              contrib.tar.gz \
-              --title "Contrib Module ${ENVOY_VERSION}" \
+            gh release create "contrib/${ENVOY_VERSION}" contrib.tar.gz \
+              --title "Contrib Module ${ENVOY}" \
               --notes "Contrib module for versioned-go-control-plane" \
-              --repo CloudNativeWorks/versioned-go-control-plane
+              --repo "${REPO}"
             rm contrib.tar.gz
           fi
-          
-          # Main release
-          tar -czf versioned-go-control-plane.tar.gz *
-          gh release create \
-            "v${TAG_VERSION}" \
-            versioned-go-control-plane.tar.gz \
-            --title "Go Control Plane ${CONTROL_PLANE_VERSION} with Envoy Protos ${ENVOY_VERSION}" \
-            --notes "Fork of go-control-plane ${{ github.event.inputs.control_plane_version }} using generated protos from envoy ${{ github.event.inputs.envoy_version }}" \
-            --repo CloudNativeWorks/versioned-go-control-plane
+
+          tar -czf versioned-go-control-plane.tar.gz -- *
+          gh release create "${TAG}" versioned-go-control-plane.tar.gz \
+            --title "Go Control Plane ${CP} with Envoy Protos ${ENVOY}" \
+            --notes "go-control-plane ${CP_VERSION} with protos generated from envoy ${ENVOY_VERSION}" \
+            --repo "${REPO}"
           rm versioned-go-control-plane.tar.gz
